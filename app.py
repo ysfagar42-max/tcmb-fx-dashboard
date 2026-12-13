@@ -1107,13 +1107,52 @@ for asset in BREAKDOWN:
                 "Parite Etkisi": last_valid(yp_df[pc]) if pc in yp_df else float("nan"),
             })
 
-st.subheader("Yılbaşından Bugüne | Birikimli Parite Etkisi Hariç Değişim")
-selected_start = pd.to_datetime(start_date, format="%d-%m-%Y")
+def fixed_year_changes(stocks, prices, year_start, observation_date):
+    """USD stoklarını referans tarihindeki fiyatlarla yeniden değerle."""
+    cols = [f"{g} - {a}" for g in SEGMENTS for a in ("USD", "EUR", "Altın")]
+    stocks = stocks.loc[stocks["Tarih"] <= observation_date, ["Tarih"] + [c for c in cols if c in stocks]].sort_values("Tarih")
+    prior = stocks.loc[stocks["Tarih"] < year_start].dropna(subset=[c for c in cols if c in stocks], how="all")
+    if prior.empty:
+        raise ValueError("Önceki yıl sonu stok gözlemi bulunamadı.")
+    base = prior.iloc[-1]
+    prices = prices.sort_values("Tarih").copy()
+    prices["EUR"] = prices["EURTRY"] / prices["USDTRY"]
+    prices["Altın"] = prices.get("XAUUSD", float("nan"))
+    result = stocks.loc[stocks["Tarih"] >= year_start, ["Tarih"]].copy()
+    for asset in ("USD", "EUR", "Altın"):
+        if asset == "USD":
+            factor = pd.Series(1.0, index=stocks.index)
+        else:
+            quotes = prices[["Tarih", asset]].dropna()
+            quotes = quotes[quotes[asset] > 0]
+            aligned = pd.merge_asof(stocks[["Tarih"]], quotes, on="Tarih", direction="backward", tolerance=pd.Timedelta(days=7))
+            factor = pd.Series(aligned[asset].to_numpy(), index=stocks.index)
+        base_price = factor.loc[base.name]
+        for group in SEGMENTS:
+            col = f"{group} - {asset}"
+            if col in stocks and pd.notna(base_price) and pd.notna(base[col]):
+                result[col] = (stocks[col] * base_price / factor - base[col]).reindex(result.index)
+    return result, base["Tarih"]
+
+
+st.subheader("Yılbaşından Bugüne | Sabit Yılbaşı Paritesiyle Değişim")
 year_start = pd.Timestamp(latest_date.year, 1, 1)
-if selected_start > year_start:
-    st.info("YTD için 1 Ocak'tan itibaren veri gerekir. Tarih aralığının başlangıcını 1 Ocak'a alın.")
-else:
-    ytd_data = yp_df[(yp_df["Tarih"] >= year_start) & (yp_df["Tarih"] <= latest_date)]
+ytd_data = pd.DataFrame(columns=["Tarih"])
+base_date = None
+try:
+    history_start = (year_start - pd.Timedelta(days=35)).strftime("%d-%m-%Y")
+    history, _ = fetch_evds_data(history_start, latest_date.strftime("%d-%m-%Y"), tuple(YP_LEVEL_SERIES.items()))
+    prices, _ = fetch_evds_data(history_start, latest_date.strftime("%d-%m-%Y"), (("USDTRY", "TP.DK.USD.A.YTL"), ("EURTRY", "TP.DK.EUR.A.YTL")))
+    try:
+        gold, _ = fetch_evds_data(history_start, latest_date.strftime("%d-%m-%Y"), (("XAUUSD", "TP.ALTINPIYASA.KAP01"),))
+        prices = prices.merge(gold[["Tarih", "XAUUSD"]], on="Tarih", how="outer")
+    except Exception as exc:
+        st.warning(f"Altın fiyatı alınamadı; XAU YTD gösterilmeyecek: {exc}")
+    ytd_data, base_date = fixed_year_changes(history, prices, year_start, latest_date)
+    st.caption(f"Sabit parite referansı: {base_date:%d.%m.%Y}. EUR/USD: TCMB alış kurları; altın: BIST USD/ons kapanış fiyatı. Bankaların değerleme kurları farklı olabileceğinden sonuçlar tahminidir.")
+except Exception as exc:
+    st.warning(f"Sabit parite YTD verisi alınamadı: {exc}")
+if not ytd_data.empty:
     ytd_rows = []
     ytd_fig = go.Figure()
     asset_colors = {
@@ -1127,14 +1166,16 @@ else:
     summary_by_segment = {segment: [] for segment in SEGMENTS}
     for segment in SEGMENTS:
         for asset in ("USD", "EUR", "Altın"):
-            col = f"Parite Etkisi Hariç - {segment} {asset}"
+            col = f"{segment} - {asset}"
             if col not in ytd_data:
                 continue
             valid = ytd_data[["Tarih", col]].dropna()
             if valid.empty:
                 continue
-            cumulative = valid[col].cumsum() / YP_SCALE
+            cumulative = valid[col] / YP_SCALE
             total = float(cumulative.iloc[-1])
+            if valid["Tarih"].iloc[-1] != latest_date:
+                continue
             name = f"{segment} | {asset}"
             color = asset_colors[name]
             ytd_rows.append({"Grup": segment, "Varlık": "XAU (Altın)" if asset == "Altın" else asset,
@@ -1158,7 +1199,7 @@ else:
             if values:
                 st.markdown(f"**{segment}:** " + " · ".join(values))
         st.caption("Pozitif (+) değer artışı, negatif (−) değer azalışı gösterir. Bunlar dönem sonu stok pozisyonu değil, yılbaşından beri birikimli parite etkisi hariç değişimdir.")
-        ytd_fig.update_layout(title=f"{latest_date.year} YTD — Kümülatif Parite Etkisi Hariç Değişim")
+        ytd_fig.update_layout(title=f"{latest_date.year} YTD — Sabit Yılbaşı Paritesiyle Değişim")
         st.plotly_chart(style_chart(ytd_fig), use_container_width=True)
         ytd_table = pd.DataFrame(ytd_rows)
         ytd_table["YTD Parite Etkisi Hariç (milyar USD karşılığı)"] = ytd_table[
@@ -1166,9 +1207,9 @@ else:
         ].map(lambda value: f"{value:+,.2f}")
         st.dataframe(ytd_table, use_container_width=True, hide_index=True)
         email_figures.append(("ytd_birikimli_parite_haric", ytd_fig))
-        st.caption("YTD, yılbaşından son yayımlanan gözleme kadar haftalık EVDS parite etkisi hariç değişimlerinin toplamıdır. Değerler milyar USD karşılığıdır; varlık isimleri USD/EUR/XAU kırılımını gösterir.")
+        st.caption("YTD, önceki yılın son haftalık stok gözlemine göre, sabit referans pariteleriyle hesaplanan tahmini değişimdir. Birim: milyar USD karşılığı.")
     else:
-        st.warning("YTD hesaplaması için gerekli haftalık seriler bulunamadı.")
+        st.warning("YTD hesaplaması için gerekli stok ve fiyat serileri bulunamadı.")
 
 st.subheader("Son Haftanın Sayısal Özeti")
 summary_table = pd.DataFrame(summary_rows)
@@ -1256,7 +1297,7 @@ def build_management_email(report_df, observation_date, period_start, dashboard_
     """
     E-posta içeriğini yalnızca EVDS'den gelen rakamlarla hazırlar.
     Stok: son gözlem, haftalık: aynı gözlemdeki parite etkisi hariç akım,
-    YTD: 1 Ocak'tan son gözleme haftalık akımların toplamı.
+    YTD: sabit yılbaşı paritesiyle tahmini stok değişimi.
     """
     assets = (("USD", "USD"), ("EUR", "EUR"), ("XAU (Altın)", "Altın"))
     segments = ("Gerçek Kişiler", "Tüzel Kişiler")
@@ -1279,11 +1320,8 @@ def build_management_email(report_df, observation_date, period_start, dashboard_
                     report_df["Tarih"] <= observation_date, change_col
                 ]) if change_col in report_df else float("nan")
             )
-            flows = (
-                pd.to_numeric(period[change_col], errors="coerce").dropna()
-                if change_col in period else pd.Series(dtype=float)
-            )
-            ytd = flows.sum() if not flows.empty else float("nan")
+            ytd = (last_valid(ytd_data.loc[ytd_data["Tarih"] == observation_date, level_col])
+                   if level_col in ytd_data else float("nan"))
             rows.append({
                 "segment": segment, "asset": label,
                 "stock": stock / YP_SCALE,
@@ -1350,7 +1388,7 @@ def build_management_email(report_df, observation_date, period_start, dashboard_
           "rakamları parite etkisi hariç değişimdir; "
           "YTD stok bakiyesi değildir. (+) artış, (-) azalıştır. "
           "Eksik EVDS verileri — ile gösterilir. "
-          "YTD haftalık serilerin toplamıdır.\n\n"
+          "YTD sabit yılbaşı paritesiyle tahmini stok değişimidir.\n\n"
           "Bilgilerinize sunulur.\n\nSaygılarımla,\n"
     )
 
@@ -1446,8 +1484,7 @@ font-size:13px;line-height:1.8;">
 &#8594; &nbsp; Metodoloji notu</div>
 <p style="font-size:12px;color:#52647c;line-height:1.7;font-style:italic;">
 YTD dönemi: {period_start:%d.%m.%Y}–{observation_date:%d.%m.%Y}.
-YTD tutarlar, ilgili TCMB EVDS haftalık parite etkisi hariç değişim serilerinin
-birikimli toplamıdır. Stok tutarlarıyla doğrudan eşitlenmemelidir.
+YTD tutarlar, önceki yılın son haftalık stok gözlemine göre sabit referans pariteleriyle hesaplanan tahmini değişimlerdir. Stok tutarlarıyla doğrudan eşitlenmemelidir.
 Artı (+) artışı, eksi (−) azalışı gösterir. Eksik veriler — ile gösterilir.
 Varlık kırılımları USD, EUR ve XAU'dur; tutarlar USD karşılığı bazındadır.</p>
 <p style="font-size:14px;line-height:1.7;margin:24px 0 22px;">
@@ -1505,5 +1542,6 @@ if st.button("E-posta Gönder", type="primary"):
         st.success("E-posta başarıyla gönderildi.")
     except Exception as exc:
         st.error(f"E-posta gönderilemedi: {exc}")
+
 
 
