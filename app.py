@@ -1144,12 +1144,17 @@ try:
     history, _ = fetch_evds_data(history_start, latest_date.strftime("%d-%m-%Y"), tuple(YP_LEVEL_SERIES.items()))
     prices, _ = fetch_evds_data(history_start, latest_date.strftime("%d-%m-%Y"), (("USDTRY", "TP.DK.USD.A.YTL"), ("EURTRY", "TP.DK.EUR.A.YTL")))
     try:
-        gold, _ = fetch_evds_data(history_start, latest_date.strftime("%d-%m-%Y"), (("XAUUSD", "TP.ALTINPIYASA.KAP01"),))
+        # Doğrulanmış EVDS TL/kg kapanış serisini USD/ons'a dönüştür.
+        gold, _ = fetch_evds_data(history_start, latest_date.strftime("%d-%m-%Y"), (("GoldTRYKG", "TP.ALTINPIYASA.KAP02"),))
+        gold = gold[["Tarih", "GoldTRYKG"]].dropna().sort_values("Tarih")
+        usd = prices[["Tarih", "USDTRY"]].dropna().sort_values("Tarih")
+        gold = pd.merge_asof(gold, usd, on="Tarih", direction="backward", tolerance=pd.Timedelta(days=7))
+        gold["XAUUSD"] = gold["GoldTRYKG"] / gold["USDTRY"].where(gold["USDTRY"] > 0) / 32.1507465686
         prices = prices.merge(gold[["Tarih", "XAUUSD"]], on="Tarih", how="outer")
     except Exception as exc:
-        st.warning(f"Altın fiyatı alınamadı; XAU YTD gösterilmeyecek: {exc}")
+        st.warning(f"Altın fiyatı alınamadı; XAU YTD hesaplanamadı: {exc}")
     ytd_data, base_date = fixed_year_changes(history, prices, year_start, latest_date)
-    st.caption(f"Sabit parite referansı: {base_date:%d.%m.%Y}. EUR/USD: TCMB alış kurları; altın: BIST USD/ons kapanış fiyatı. Bankaların değerleme kurları farklı olabileceğinden sonuçlar tahminidir.")
+    st.caption(f"Sabit parite referansı: {base_date:%d.%m.%Y}. EUR/USD: TCMB alış kurları; altın: BIST TL/kg kapanış fiyatından TCMB USD alış kuruyla türetilen USD/ons fiyatı. Bankaların değerleme kurları farklı olabileceğinden sonuçlar tahminidir.")
 except Exception as exc:
     st.warning(f"Sabit parite YTD verisi alınamadı: {exc}")
 if not ytd_data.empty:
@@ -1168,13 +1173,16 @@ if not ytd_data.empty:
         for asset in ("USD", "EUR", "Altın"):
             col = f"{segment} - {asset}"
             if col not in ytd_data:
+                summary_by_segment[segment].append(f"{asset}: Veri yok")
                 continue
             valid = ytd_data[["Tarih", col]].dropna()
             if valid.empty:
+                summary_by_segment[segment].append(f"{asset}: Veri yok")
                 continue
             cumulative = valid[col] / YP_SCALE
             total = float(cumulative.iloc[-1])
             if valid["Tarih"].iloc[-1] != latest_date:
+                summary_by_segment[segment].append(f"{asset}: Veri yok")
                 continue
             name = f"{segment} | {asset}"
             color = asset_colors[name]
@@ -1207,7 +1215,7 @@ if not ytd_data.empty:
         ].map(lambda value: f"{value:+,.2f}")
         st.dataframe(ytd_table, use_container_width=True, hide_index=True)
         email_figures.append(("ytd_birikimli_parite_haric", ytd_fig))
-        st.caption("YTD, önceki yılın son haftalık stok gözlemine göre, sabit referans pariteleriyle hesaplanan tahmini değişimdir. Birim: milyar USD karşılığı.")
+        st.caption("YTD değişimleri, önceki yılın son haftalık gözlemindeki EUR/USD paritesi ve USD/ons altın fiyatı sabit tutularak hesaplanır (tahmini, milyar USD karşılığı).")
     else:
         st.warning("YTD hesaplaması için gerekli stok ve fiyat serileri bulunamadı.")
 
@@ -1388,7 +1396,7 @@ def build_management_email(report_df, observation_date, period_start, dashboard_
           "rakamları parite etkisi hariç değişimdir; "
           "YTD stok bakiyesi değildir. (+) artış, (-) azalıştır. "
           "Eksik EVDS verileri — ile gösterilir. "
-          "YTD sabit yılbaşı paritesiyle tahmini stok değişimidir.\n\n"
+          "YTD değişimleri, önceki yılın son haftalık gözlemindeki EUR/USD paritesi ve USD/ons altın fiyatı sabit tutularak hesaplanır (tahmini, milyar USD karşılığı).\n\n"
           "Bilgilerinize sunulur.\n\nSaygılarımla,\n"
     )
 
@@ -1484,7 +1492,7 @@ font-size:13px;line-height:1.8;">
 &#8594; &nbsp; Metodoloji notu</div>
 <p style="font-size:12px;color:#52647c;line-height:1.7;font-style:italic;">
 YTD dönemi: {period_start:%d.%m.%Y}–{observation_date:%d.%m.%Y}.
-YTD tutarlar, önceki yılın son haftalık stok gözlemine göre sabit referans pariteleriyle hesaplanan tahmini değişimlerdir. Stok tutarlarıyla doğrudan eşitlenmemelidir.
+YTD değişimleri, önceki yılın son haftalık gözlemindeki EUR/USD paritesi ve USD/ons altın fiyatı sabit tutularak hesaplanır (tahmini, milyar USD karşılığı).
 Artı (+) artışı, eksi (−) azalışı gösterir. Eksik veriler — ile gösterilir.
 Varlık kırılımları USD, EUR ve XAU'dur; tutarlar USD karşılığı bazındadır.</p>
 <p style="font-size:14px;line-height:1.7;margin:24px 0 22px;">
